@@ -14,6 +14,7 @@ python-dotenv==1.2.4
 # Document Processing
 pypdf==7.3.1
 python-docx==1.2.0
+pymupdf==2.2
 
 # Backend API
 fastapi==0.166.0
@@ -29,3 +30,5 @@ ragas==0.4.4
 
 # Testing
 pytest==9.2.0
+
+pymupdf==2.2

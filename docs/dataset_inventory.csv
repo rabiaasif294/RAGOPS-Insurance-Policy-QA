@@ -1,7 +1,6 @@
-
 document_id,document_name,category,filename,format,source_url,file_size_bytes,collection_date,role
 UBL-001,Domestic Air Travel Policy Wording,Travel Insurance,Domestic-Air-Travel-Policy-Wording.pdf,PDF,https://ublinsurers.com/media/policy-wordings,5802541,2026-12-09,Source policy document
 UBL-002,Home Insurance Policy Wording,Home Insurance,Home-Insurance-Policy-Wording.pdf,PDF,https://ublinsurers.com/media/policy-wordings,2401417,2026-12-09,Source policy document
 UBL-003,Motor Insurance Policy Wording,Motor Insurance,Motor-Insurance-Policy-Wording.pdf,PDF,https://ublinsurers.com/media/policy-wordings,1072513,2026-12-09,Source policy document
 UBL-004,Personal Accident Insurance Policy Wording,Personal Accident Insurance,Personal-Accident-Insurance-Policy-Wording.pdf,PDF,https://ublinsurers.com/media/policy-wordings,546289,2026-12-09,Source policy document
-UBL-005,International Air Travel Policy Wording,Travel Insurance,Policy-Wording-ScheduleEx.-Countries.pdf,PDF,https://ublinsurers.com/media/policy-wordings,860993,2026-12-09,Source policy document
+UBL-005,International-Air-Travel-Policy-Wording,Travel Insurance,International-Air-Travel-Policy-Wording.pdf,PDF,https://ublinsurers.com/media/policy-wordings,860993,2026-12-09,Source policy document
