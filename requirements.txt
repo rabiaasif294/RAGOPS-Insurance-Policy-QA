@@ -1,0 +1,31 @@
+
+# Google Gemini
+google-genai==3.8.0
+
+# Vector Database
+qdrant-client==1.20.0
+
+# Embeddings
+sentence-transformers==6.3.0
+
+# Environment Configuration
+python-dotenv==1.2.4
+
+# Document Processing
+pypdf==7.3.1
+python-docx==1.2.0
+
+# Backend API
+fastapi==0.166.0
+uvicorn[standard]==0.56.0
+python-multipart==0.0.34
+
+# Data Processing
+numpy==2.5.5
+pandas==3.1.2
+
+# Evaluation
+ragas==0.4.4
+
+# Testing
+pytest==9.2.0
