@@ -1,4 +1,4 @@
-
+import time
 import argparse
 import sys
 from pathlib import Path
@@ -215,13 +215,54 @@ def build_context(retrieved_chunks):
 # STEP 3: GENERATE ANSWER USING GEMINI
 # --------------------------------------------------
 
+
+def is_retryable_gemini_error(error):
+    """
+    Identify temporary Gemini connection and timeout errors.
+    Check the exception chain as well as the outer exception.
+    """
+
+    retryable_names = {
+        "APIConnectionError",
+        "APITimeoutError",
+        "TimeoutException",
+        "ConnectError",
+        "RemoteProtocolError",
+    }
+
+    current_error = error
+    visited = set()
+
+    while current_error is not None:
+
+        if id(current_error) in visited:
+            break
+
+        visited.add(id(current_error))
+
+        if type(current_error).__name__ in retryable_names:
+            return True
+
+        current_error = (
+            current_error.__cause__
+            or current_error.__context__
+        )
+
+    return False
+
+
 def generate_answer(
     question,
     context,
     gemini_client,
     model_name,
 ):
-    """Generate a grounded answer using Gemini."""
+    """
+    Generate a grounded answer using Gemini.
+
+    Retry temporary network and timeout failures up to
+    three total attempts, with a short backoff.
+    """
 
     prompt = f"""
 Answer the following question using the supplied
@@ -251,24 +292,59 @@ ANSWER REQUIREMENTS:
   insufficient to answer the question.
 """
 
-    interaction = gemini_client.interactions.create(
-        model=model_name,
-        system_instruction=SYSTEM_INSTRUCTION,
-        input=prompt,
-        generation_config={
-            "temperature": 0.1,
-            "max_output_tokens": MAX_OUTPUT_TOKENS,
-        },
+    max_attempts = 3
+
+    for attempt in range(1, max_attempts + 1):
+
+        try:
+
+            interaction = gemini_client.interactions.create(
+                model=model_name,
+                system_instruction=SYSTEM_INSTRUCTION,
+                input=prompt,
+                generation_config={
+                    "temperature": 0.1,
+                    "max_output_tokens": MAX_OUTPUT_TOKENS,
+                },
+            )
+
+            answer = interaction.output_text
+
+            if not answer or not answer.strip():
+                raise RuntimeError(
+                    "Gemini returned an empty response."
+                )
+
+            return answer.strip()
+
+        except Exception as error:
+
+            # Only retry connection and timeout errors.
+            # Do not retry invalid requests or authentication errors.
+            if not is_retryable_gemini_error(error):
+                raise
+
+            if attempt == max_attempts:
+                print(
+                    "Gemini connection failed after "
+                    f"{max_attempts} attempts."
+                )
+                raise
+
+            delay_seconds = 2 ** attempt
+
+            print(
+                f"Temporary Gemini connection error. "
+                f"Attempt {attempt}/{max_attempts} failed. "
+                f"Retrying in {delay_seconds} seconds..."
+            )
+
+            time.sleep(delay_seconds)
+
+    raise RuntimeError(
+        "Gemini answer generation failed."
     )
 
-    answer = interaction.output_text
-
-    if not answer or not answer.strip():
-        raise RuntimeError(
-            "Gemini returned an empty response."
-        )
-
-    return answer.strip()
 
 
 # --------------------------------------------------
