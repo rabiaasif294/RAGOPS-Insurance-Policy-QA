@@ -1,0 +1,86 @@
+
+name: ragops-insurance
+
+services:
+
+  # ======================================
+  # QDRANT VECTOR DATABASE
+  # ======================================
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.3
+    container_name: ragops-qdrant
+    restart: unless-stopped
+
+    ports:
+      - "127.0.0.1:6333:6333"
+      - "127.0.0.1:6334:6334"
+
+    volumes:
+      - qdrant_storage:/qdrant/storage
+
+  # ======================================
+  # FASTAPI APPLICATION
+  # ======================================
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+
+    container_name: ragops-api
+    restart: unless-stopped
+
+    depends_on:
+      - qdrant
+
+    env_file:
+      - .env
+
+    environment:
+      APP_ENV: "production"
+      DEBUG: "False"
+
+      QDRANT_HOST: "qdrant"
+      QDRANT_PORT: "6333"
+      QDRANT_COLLECTION: "insurance_policies"
+
+      GEMINI_MODEL: "${GEMINI_MODEL:-gemini-3.8-flash}"
+
+      EMBEDDING_MODEL: "${EMBEDDING_MODEL:-sentence-transformers/all-MiniLM-L6-v2}"
+
+      HF_HOME: "/home/app/.cache/huggingface"
+
+    ports:
+      - "127.0.0.1:8000:8000"
+
+    volumes:
+      - hf_cache:/home/app/.cache/huggingface
+
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"
+
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 10m
+
+
+# ======================================
+# PERSISTENT DOCKER VOLUMES
+# ======================================
+
+volumes:
+
+  # Reuse the existing Qdrant database volume.
+  qdrant_storage:
+    external: true
+    name: ragops_qdrant_storage
+
+  # Store the downloaded embedding model.
+  hf_cache:
+    name: ragops_hf_cache

@@ -1,0 +1,46 @@
+
+# Git
+.git
+.git/**
+
+# Python environments
+.venv/
+venv/
+env/
+
+# Python cache
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Environment variables and secrets
+.env
+.env.*
+
+# Local datasets and generated policy data
+data/
+data/**
+outputs/
+
+# Qdrant local storage
+qdrant_storage/
+
+# Generated embeddings and extracted text
+*.npz
+*.npy
+*.jsonl
+
+# Logs and temporary files
+*.log
+temp/
+tmp/
+
+# IDE and operating system files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Jupyter checkpoints
+.ipynb_checkpoints/
