@@ -1,0 +1,26 @@
+
+{
+  "dataset_name": "UBL Insurance Policy RAG Evaluation",
+  "version": "1.0",
+  "description": "Curated question and reference-answer dataset for evaluating the UBL insurance-policy RAG system.",
+  "test_cases": [
+    {
+      "id": "UBL-EVAL-001",
+      "question": "What payment options are available for home insurance premiums?",
+      "reference": "The Home Insurance premium may be paid in full at policy inception or by installments if the insurer and insured mutually agree. The first installment must be paid at issuance or inception, and subsequent installments must be paid on or before their scheduled due dates. If an installment is not received by its scheduled due date, coverage is suspended. The Leading Co-insurer may enforce the premium payment clause on behalf of all participating co-insurers.",
+      "expected_document_id": "UBL-002",
+      "expected_pages": [1],
+      "top_k": 5,
+      "reference_verified": false
+    },
+    {
+      "id": "UBL-EVAL-002",
+      "question": "What happens if a home insurance premium installment is not paid by its due date?",
+      "reference": "If an installment is not received by the scheduled due date, insurance coverage under the Home Insurance policy is suspended. The first installment must be paid at policy issuance or inception, and remaining installments must be paid on or before their scheduled due dates.",
+      "expected_document_id": "UBL-002",
+      "expected_pages": [1],
+      "top_k": 5,
+      "reference_verified": false
+    }
+  ]
+}

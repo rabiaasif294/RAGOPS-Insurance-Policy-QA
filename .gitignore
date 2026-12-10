@@ -53,3 +53,7 @@ dist/
 # Coverage reports
 .coverage
 htmlcov/
+
+
+# Generated RAG evaluation reports
+results/evaluation/
