@@ -8,6 +8,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel, Field
+from prometheus_client import make_asgi_app
 
 
 # ==================================================
@@ -39,15 +40,23 @@ from rag_pipeline import (
     generate_answer,
 )
 
+from observability import (
+    configure_logging,
+    RequestObservabilityMiddleware,
+    QDRANT_UP,
+    RAG_QUERIES,
+    RAG_QUERY_DURATION,
+    QDRANT_RETRIEVAL_DURATION,
+    GEMINI_GENERATION_DURATION,
+    GEMINI_REQUESTS,
+)
+
 
 # ==================================================
 # 3. LOGGING CONFIGURATION
 # ==================================================
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
-)
+configure_logging()
 
 logger = logging.getLogger("ragops.api")
 
@@ -100,15 +109,10 @@ class SourceReference(BaseModel):
     """Information about a retrieved policy source."""
 
     source_label: str
-
     document_name: str
-
     document_id: str
-
     page_number: int | str
-
     chunk_id: str
-
     similarity_score: float
 
 
@@ -116,15 +120,10 @@ class QuestionResponse(BaseModel):
     """Structured RAG API response."""
 
     question: str
-
     answer: str
-
     status: str
-
     retrieved_count: int
-
     model: str
-
     sources: list[SourceReference]
 
 
@@ -132,15 +131,10 @@ class HealthResponse(BaseModel):
     """Application health information."""
 
     status: str
-
     qdrant_status: str
-
     collection_name: str
-
     points_count: int
-
     embedding_model: str
-
     gemini_model: str
 
 
@@ -160,11 +154,12 @@ async def lifespan(app: FastAPI):
     qdrant_client = None
     gemini_client = None
 
+    QDRANT_UP.set(0)
+
     logger.info("Starting RAGOps API...")
 
     try:
 
-        # Load configuration.
         settings = get_settings()
 
         # ------------------------------------------
@@ -245,7 +240,6 @@ async def lifespan(app: FastAPI):
                 "Qdrant collection has an incorrect vector dimension."
             )
 
-        # Verify stored vectors.
         point_count = qdrant_client.count(
             collection_name=settings.qdrant_collection,
             exact=True,
@@ -261,6 +255,8 @@ async def lifespan(app: FastAPI):
             point_count,
         )
 
+        QDRANT_UP.set(1)
+
         # ------------------------------------------
         # Initialize Gemini client
         # ------------------------------------------
@@ -271,18 +267,24 @@ async def lifespan(app: FastAPI):
 
         logger.info("Gemini client initialized.")
 
+        logger.info(
+            "Primary Gemini model: %s",
+            settings.gemini_model,
+        )
+
+        logger.info(
+            "Fallback Gemini model: %s",
+            settings.gemini_fallback_model or "Disabled",
+        )
+
         # ------------------------------------------
         # Store shared resources
         # ------------------------------------------
 
         app.state.settings = settings
-
         app.state.embedding_model = embedding_model
-
         app.state.qdrant_client = qdrant_client
-
         app.state.gemini_client = gemini_client
-
         app.state.points_count = point_count
 
         logger.info("RAGOps API startup completed.")
@@ -299,12 +301,11 @@ async def lifespan(app: FastAPI):
 
     finally:
 
-        # Close Qdrant connection.
-        if qdrant_client is not None:
+        QDRANT_UP.set(0)
 
+        if qdrant_client is not None:
             qdrant_client.close()
 
-        # Close Gemini client when supported.
         if gemini_client is not None:
 
             close_method = getattr(
@@ -344,6 +345,15 @@ app = FastAPI(
 
     lifespan=lifespan,
 )
+
+
+# ==================================================
+# 8.1. MONITORING AND OBSERVABILITY
+# ==================================================
+
+app.add_middleware(RequestObservabilityMiddleware)
+
+app.mount("/metrics", make_asgi_app())
 
 
 # ==================================================
@@ -394,6 +404,8 @@ def health_check(request: Request):
                 "Qdrant collection is not healthy."
             )
 
+        QDRANT_UP.set(1)
+
         return HealthResponse(
             status="healthy",
             qdrant_status=collection_info.status.value,
@@ -404,6 +416,8 @@ def health_check(request: Request):
         )
 
     except Exception as error:
+
+        QDRANT_UP.set(0)
 
         logger.exception(
             "Health check failed."
@@ -430,8 +444,8 @@ def query_policy(
     """
     Accept an insurance question and return a grounded answer.
 
-    Synchronous path operation functions are executed
-    by FastAPI in its threadpool.
+    Supports automatic Gemini model failover and tracks
+    RAG, Qdrant and Gemini performance metrics.
     """
 
     question = body.question.strip()
@@ -452,6 +466,10 @@ def query_policy(
 
     collection_name = settings.qdrant_collection
 
+    query_start = time.perf_counter()
+
+    outcome = "error"
+
     try:
 
         logger.info(
@@ -462,13 +480,23 @@ def query_policy(
         # Retrieve relevant policy passages
         # ------------------------------------------
 
-        retrieved_chunks = retrieve_policy_chunks(
-            question=question,
-            embedding_model=embedding_model,
-            qdrant_client=qdrant_client,
-            collection_name=collection_name,
-            top_k=body.top_k,
-        )
+        retrieval_start = time.perf_counter()
+
+        try:
+
+            retrieved_chunks = retrieve_policy_chunks(
+                question=question,
+                embedding_model=embedding_model,
+                qdrant_client=qdrant_client,
+                collection_name=collection_name,
+                top_k=body.top_k,
+            )
+
+        finally:
+
+            QDRANT_RETRIEVAL_DURATION.observe(
+                time.perf_counter() - retrieval_start
+            )
 
         logger.info(
             "Retrieved %s relevant passages.",
@@ -481,17 +509,14 @@ def query_policy(
 
         if not retrieved_chunks:
 
+            outcome = "insufficient_evidence"
+
             return QuestionResponse(
                 question=question,
-
                 answer=INSUFFICIENT_EVIDENCE_MESSAGE,
-
                 status="insufficient_evidence",
-
                 retrieved_count=0,
-
                 model=settings.gemini_model,
-
                 sources=[],
             )
 
@@ -507,16 +532,45 @@ def query_policy(
         # Generate answer through Gemini
         # ------------------------------------------
 
-        answer = generate_answer(
-            question=question,
-            context=context,
-            gemini_client=gemini_client,
-            model_name=settings.gemini_model,
-        )
+        generation_start = time.perf_counter()
+
+        try:
+
+            answer, model_used = generate_answer(
+                question=question,
+                context=context,
+                gemini_client=gemini_client,
+                model_name=settings.gemini_model,
+                fallback_model_name=settings.gemini_fallback_model,
+                return_model=True,
+            )
+
+        except Exception:
+
+            GEMINI_REQUESTS.labels(
+                outcome="error"
+            ).inc()
+
+            raise
+
+        else:
+
+            GEMINI_REQUESTS.labels(
+                outcome="success"
+            ).inc()
+
+        finally:
+
+            GEMINI_GENERATION_DURATION.observe(
+                time.perf_counter() - generation_start
+            )
 
         logger.info(
-            "RAG answer generated successfully."
+            "RAG answer generated successfully using model: %s",
+            model_used,
         )
+
+        outcome = "answered"
 
         # ------------------------------------------
         # Return structured response
@@ -524,15 +578,10 @@ def query_policy(
 
         return QuestionResponse(
             question=question,
-
             answer=answer,
-
             status="answered",
-
             retrieved_count=len(retrieved_chunks),
-
-            model=settings.gemini_model,
-
+            model=model_used,
             sources=sources,
         )
 
@@ -549,6 +598,16 @@ def query_policy(
                 "Check application logs."
             ),
         ) from error
+
+    finally:
+
+        RAG_QUERIES.labels(
+            outcome=outcome
+        ).inc()
+
+        RAG_QUERY_DURATION.observe(
+            time.perf_counter() - query_start
+        )
 
 
 # ==================================================

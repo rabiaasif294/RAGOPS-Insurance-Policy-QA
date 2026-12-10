@@ -19,6 +19,12 @@ services:
     volumes:
       - qdrant_storage:/qdrant/storage
 
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   # ======================================
   # FASTAPI APPLICATION
   # ======================================
@@ -32,7 +38,8 @@ services:
     restart: unless-stopped
 
     depends_on:
-      - qdrant
+      qdrant:
+        condition: service_started
 
     env_file:
       - .env
@@ -41,14 +48,21 @@ services:
       APP_ENV: "production"
       DEBUG: "False"
 
+      # Qdrant configuration
       QDRANT_HOST: "qdrant"
       QDRANT_PORT: "6333"
       QDRANT_COLLECTION: "insurance_policies"
 
+      # Primary Gemini model
       GEMINI_MODEL: "${GEMINI_MODEL:-gemini-3.8-flash}"
 
+      # Automatic fallback Gemini model
+      GEMINI_FALLBACK_MODEL: "${GEMINI_FALLBACK_MODEL:-gemini-3.5-flash-lite}"
+
+      # Embedding model configuration
       EMBEDDING_MODEL: "${EMBEDDING_MODEL:-sentence-transformers/all-MiniLM-L6-v2}"
 
+      # Hugging Face model cache
       HF_HOME: "/home/app/.cache/huggingface"
 
     ports:
@@ -69,6 +83,42 @@ services:
       retries: 5
       start_period: 10m
 
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ======================================
+  # PROMETHEUS MONITORING SERVER
+  # ======================================
+
+  prometheus:
+    image: prom/prometheus:v3.13.7
+    container_name: ragops-prometheus
+    restart: unless-stopped
+
+    depends_on:
+      api:
+        condition: service_healthy
+
+    ports:
+      - "127.0.0.1:9090:9090"
+
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 
 # ======================================
 # PERSISTENT DOCKER VOLUMES
@@ -76,11 +126,15 @@ services:
 
 volumes:
 
-  # Reuse the existing Qdrant database volume.
+  # Preserve the existing Qdrant database.
   qdrant_storage:
     external: true
     name: ragops_qdrant_storage
 
-  # Store the downloaded embedding model.
+  # Preserve the downloaded embedding model.
   hf_cache:
     name: ragops_hf_cache
+
+  # Store Prometheus monitoring history.
+  prometheus_data:
+    name: ragops_prometheus_data

@@ -1,5 +1,7 @@
-import time
+
 import argparse
+import logging
+import re
 import sys
 from pathlib import Path
 
@@ -12,11 +14,13 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-
 from config.embedding_config import load_embedding_model
 from config.gemini_config import create_gemini_client
 from config.qdrant_config import create_qdrant_client
 from config.settings import get_settings
+
+
+logger = logging.getLogger("ragops.gemini")
 
 
 # --------------------------------------------------
@@ -30,6 +34,10 @@ MIN_RELEVANCE_SCORE = 0.35
 EXPECTED_DIMENSIONS = 384
 
 MAX_OUTPUT_TOKENS = 1200
+
+# The Google GenAI SDK performs its own request retries.
+# Avoid adding another long retry loop on top of it.
+# After the SDK reports a temporary failure, switch models.
 
 
 # --------------------------------------------------
@@ -128,7 +136,7 @@ def retrieve_policy_chunks(
         with_payload=True,
     )
 
-    # Remove results that are below our relevance threshold.
+    # Remove results below our relevance threshold.
     relevant_results = [
         point
         for point in response.points
@@ -212,25 +220,128 @@ def build_context(retrieved_chunks):
 
 
 # --------------------------------------------------
-# STEP 3: GENERATE ANSWER USING GEMINI
+# STEP 3: GEMINI ERROR CLASSIFICATION
 # --------------------------------------------------
+
+RETRYABLE_HTTP_STATUS_CODES = {
+    408,
+    429,
+    500,
+    502,
+    503,
+    504,
+}
+
+RETRYABLE_ERROR_NAMES = {
+    "APIConnectionError",
+    "APITimeoutError",
+    "TimeoutException",
+    "ConnectError",
+    "ConnectionError",
+    "RemoteProtocolError",
+    "InternalServerError",
+    "ServerError",
+    "ServiceUnavailable",
+    "ResourceExhausted",
+    "TooManyRequests",
+    "DeadlineExceeded",
+    "GatewayTimeout",
+    "CreateInteractionServerError",
+}
+
+RETRYABLE_STATUS_PATTERN = re.compile(
+    r"(?:error\s*code|status(?:\s*code)?|http)"
+    r"[^0-9]{0,12}"
+    r"(408|429|500|502|503|504)\b",
+    re.IGNORECASE,
+)
+
+
+class EmptyGeminiResponseError(RuntimeError):
+    """Raised when Gemini returns an empty answer."""
+
+
+def extract_gemini_error_status(error):
+    """Extract an HTTP status code from a Gemini exception."""
+
+    attributes = (
+        "code",
+        "status_code",
+        "http_status",
+    )
+
+    for attribute in attributes:
+
+        value = getattr(error, attribute, None)
+
+        if isinstance(value, int):
+            if value in RETRYABLE_HTTP_STATUS_CODES:
+                return value
+
+        if isinstance(value, str):
+
+            match = re.search(
+                r"\b(408|429|500|502|503|504)\b",
+                value,
+            )
+
+            if match:
+                return int(match.group(1))
+
+    # Some SDK errors store their status in response.
+    response = getattr(error, "response", None)
+
+    if response is not None:
+
+        for attribute in (
+            "status_code",
+            "status",
+        ):
+
+            value = getattr(
+                response,
+                attribute,
+                None,
+            )
+
+            if isinstance(value, int):
+                if value in RETRYABLE_HTTP_STATUS_CODES:
+                    return value
+
+    # Inspect the exception message.
+    error_text = str(error)
+
+    match = RETRYABLE_STATUS_PATTERN.search(
+        error_text
+    )
+
+    if match:
+        return int(match.group(1))
+
+    return None
 
 
 def is_retryable_gemini_error(error):
     """
-    Identify temporary Gemini connection and timeout errors.
-    Check the exception chain as well as the outer exception.
+    Identify temporary Gemini API failures.
+
+    Supports:
+    - HTTP 408
+    - HTTP 429
+    - HTTP 500
+    - HTTP 502
+    - HTTP 503
+    - HTTP 504
+    - Connection failures
+    - Timeout failures
+    - Temporary Gemini service errors
+
+    Authentication and invalid-request errors are not
+    treated as temporary failures.
     """
 
-    retryable_names = {
-        "APIConnectionError",
-        "APITimeoutError",
-        "TimeoutException",
-        "ConnectError",
-        "RemoteProtocolError",
-    }
-
     current_error = error
+
     visited = set()
 
     while current_error is not None:
@@ -240,9 +351,39 @@ def is_retryable_gemini_error(error):
 
         visited.add(id(current_error))
 
-        if type(current_error).__name__ in retryable_names:
+        # Check HTTP status code.
+        status_code = extract_gemini_error_status(
+            current_error
+        )
+
+        if status_code is not None:
             return True
 
+        # Check exception class name.
+        error_name = type(current_error).__name__
+
+        if error_name in RETRYABLE_ERROR_NAMES:
+            return True
+
+        # Check known temporary service messages.
+        error_text = str(current_error).lower()
+
+        temporary_messages = (
+            "service_unavailable",
+            "resource_exhausted",
+            "too many requests",
+            "currently experiencing high demand",
+            "temporarily unavailable",
+            "deadline exceeded",
+        )
+
+        if any(
+            message in error_text
+            for message in temporary_messages
+        ):
+            return True
+
+        # Inspect wrapped SDK exceptions.
         current_error = (
             current_error.__cause__
             or current_error.__context__
@@ -251,17 +392,31 @@ def is_retryable_gemini_error(error):
     return False
 
 
+# --------------------------------------------------
+# STEP 4: GENERATE ANSWER WITH MODEL FAILOVER
+# --------------------------------------------------
+
 def generate_answer(
     question,
     context,
     gemini_client,
     model_name,
+    fallback_model_name=None,
+    return_model=False,
 ):
     """
-    Generate a grounded answer using Gemini.
+    Generate a grounded insurance-policy answer.
 
-    Retry temporary network and timeout failures up to
-    three total attempts, with a short backoff.
+    Model execution order:
+
+    1. Try the primary Gemini model.
+    2. If it fails with a temporary error, try the fallback.
+    3. Return the answer and optionally the model used.
+
+    Authentication and invalid-request errors are propagated
+    instead of triggering unnecessary model switching.
+
+    The Gemini SDK handles its own request-level retries.
     """
 
     prompt = f"""
@@ -292,14 +447,27 @@ ANSWER REQUIREMENTS:
   insufficient to answer the question.
 """
 
-    max_attempts = 3
+    # Prepare the model execution order.
+    models_to_try = [model_name]
 
-    for attempt in range(1, max_attempts + 1):
+    if (
+        fallback_model_name
+        and fallback_model_name != model_name
+    ):
+        models_to_try.append(fallback_model_name)
+
+    # Try the primary model, followed by the fallback.
+    for index, current_model in enumerate(models_to_try):
 
         try:
 
+            logger.info(
+                "Generating answer using Gemini model: %s",
+                current_model,
+            )
+
             interaction = gemini_client.interactions.create(
-                model=model_name,
+                model=current_model,
                 system_instruction=SYSTEM_INSTRUCTION,
                 input=prompt,
                 generation_config={
@@ -311,44 +479,69 @@ ANSWER REQUIREMENTS:
             answer = interaction.output_text
 
             if not answer or not answer.strip():
-                raise RuntimeError(
-                    "Gemini returned an empty response."
+                raise EmptyGeminiResponseError(
+                    f"Gemini model {current_model} "
+                    "returned an empty response."
                 )
 
-            return answer.strip()
+            answer = answer.strip()
+
+            logger.info(
+                "Answer successfully generated using model: %s",
+                current_model,
+            )
+
+            if return_model:
+                return answer, current_model
+
+            return answer
 
         except Exception as error:
 
-            # Only retry connection and timeout errors.
-            # Do not retry invalid requests or authentication errors.
-            if not is_retryable_gemini_error(error):
-                raise
-
-            if attempt == max_attempts:
-                print(
-                    "Gemini connection failed after "
-                    f"{max_attempts} attempts."
-                )
-                raise
-
-            delay_seconds = 2 ** attempt
-
-            print(
-                f"Temporary Gemini connection error. "
-                f"Attempt {attempt}/{max_attempts} failed. "
-                f"Retrying in {delay_seconds} seconds..."
+            has_fallback = (
+                index + 1 < len(models_to_try)
             )
 
-            time.sleep(delay_seconds)
+            should_switch_model = (
+                isinstance(
+                    error,
+                    EmptyGeminiResponseError
+                )
+                or is_retryable_gemini_error(error)
+            )
+
+            # Switch to fallback only for temporary failures
+            # or an empty answer from the primary model.
+            if has_fallback and should_switch_model:
+
+                next_model = models_to_try[index + 1]
+
+                logger.warning(
+                    "Gemini model %s failed. "
+                    "Switching to fallback model %s. "
+                    "Error: %s",
+                    current_model,
+                    next_model,
+                    type(error).__name__,
+                )
+
+                continue
+
+            # Both models failed, or the error is permanent.
+            logger.exception(
+                "Gemini generation failed using model %s.",
+                current_model,
+            )
+
+            raise
 
     raise RuntimeError(
         "Gemini answer generation failed."
     )
 
 
-
 # --------------------------------------------------
-# STEP 4: DISPLAY SOURCES
+# STEP 5: DISPLAY SOURCES
 # --------------------------------------------------
 
 def display_sources(sources):
@@ -383,7 +576,7 @@ def display_sources(sources):
 
 
 # --------------------------------------------------
-# STEP 5: MAIN RAG PIPELINE
+# STEP 6: MAIN RAG PIPELINE
 # --------------------------------------------------
 
 def main():
@@ -425,6 +618,7 @@ def main():
     settings = get_settings()
 
     qdrant_client = None
+    gemini_client = None
 
     try:
 
@@ -457,7 +651,10 @@ def main():
                 "Qdrant collection is not healthy."
             )
 
-        if collection_info.config.params.vectors.size != EXPECTED_DIMENSIONS:
+        if (
+            collection_info.config.params.vectors.size
+            != EXPECTED_DIMENSIONS
+        ):
             raise ValueError(
                 "Qdrant collection dimension mismatch."
             )
@@ -512,8 +709,13 @@ def main():
         gemini_client = create_gemini_client()
 
         print(
-            "Gemini model:",
+            "Primary Gemini model:",
             settings.gemini_model
+        )
+
+        print(
+            "Fallback Gemini model:",
+            settings.gemini_fallback_model
         )
 
         # ------------------------------------------
@@ -522,11 +724,13 @@ def main():
 
         print("\nGenerating grounded answer...")
 
-        answer = generate_answer(
+        answer, model_used = generate_answer(
             question=question,
             context=context,
             gemini_client=gemini_client,
             model_name=settings.gemini_model,
+            fallback_model_name=settings.gemini_fallback_model,
+            return_model=True,
         )
 
         # ------------------------------------------
@@ -542,6 +746,10 @@ def main():
         print("\nQuestion:")
 
         print(question)
+
+        print("\nModel used:")
+
+        print(model_used)
 
         print("\nAnswer:\n")
 
@@ -559,6 +767,24 @@ def main():
 
         if qdrant_client is not None:
             qdrant_client.close()
+
+        if gemini_client is not None:
+
+            close_method = getattr(
+                gemini_client,
+                "close",
+                None,
+            )
+
+            if callable(close_method):
+
+                try:
+                    close_method()
+
+                except Exception:
+                    logger.exception(
+                        "Error while closing Gemini client."
+                    )
 
 
 # --------------------------------------------------
