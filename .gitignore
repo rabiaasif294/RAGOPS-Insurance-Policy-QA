@@ -57,3 +57,6 @@ htmlcov/
 
 # Generated RAG evaluation reports
 results/evaluation/
+
+# Generated load-testing reports
+results/load_tests/

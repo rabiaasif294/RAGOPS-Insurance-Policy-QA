@@ -1,0 +1,3 @@
+
+# Optional load-testing tools
+locust==2.48.0
